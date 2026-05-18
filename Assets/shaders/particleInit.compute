@@ -1,0 +1,104 @@
+#pragma kernel CSMain
+
+float3 _SimulationCenter;
+float3 _SimulationSize;
+int _NumParticles;
+int _Seed;
+float3 _InitialVelocity;
+
+struct Particle
+{
+    float3 pos;
+    float3 color;
+    float3 velocity;
+};
+
+RWStructuredBuffer<Particle> _Particles;
+
+float3 getSimMax() { return _SimulationCenter + _SimulationSize * 0.5; }
+float3 getSimMin() { return _SimulationCenter - _SimulationSize * 0.5; }
+
+float random(uint seed)
+{ 
+    seed = (seed << 13) ^ seed;
+    return ((seed * (seed * seed * 15731 + 789221) + 1376312589) & 0x7fffffff) / 2147483648.0;
+}
+
+uint getParticleSeed(uint index, uint component)
+{
+    return (uint)(_Seed * 73856093) ^ (index * 19349663) ^ (component * 83492791);
+}
+
+float3 generateUniformPos(uint index)
+{
+    float3 minBounds = getSimMin();
+    float3 maxBounds = getSimMax();
+    float3 size = maxBounds - minBounds;
+    
+    float volume = size.x * size.y * size.z;
+    float density = _NumParticles / volume;
+    
+    int gridX = max(1, int(round(pow(_NumParticles * size.x * size.x / (size.y * size.z), 1.0/3.0))));
+    int gridY = max(1, int(round(pow(_NumParticles * size.y * size.y / (size.x * size.z), 1.0/3.0))));
+    int gridZ = max(1, int(round(pow(_NumParticles * size.z * size.z / (size.x * size.y), 1.0/3.0))));
+    
+    int totalCells = gridX * gridY * gridZ;
+    while (totalCells < _NumParticles)
+    {
+        if (size.x >= size.y && size.x >= size.z) gridX++;
+        else if (size.y >= size.x && size.y >= size.z) gridY++;
+        else gridZ++;
+        totalCells = gridX * gridY * gridZ;
+    }
+    
+    int iz = index / (gridX * gridY);
+    int iy = (index - iz * gridX * gridY) / gridX;
+    int ix = index - iz * gridX * gridY - iy * gridX;
+    
+    float offsetX = random(getParticleSeed(index, 0));
+    float offsetY = random(getParticleSeed(index, 1));
+    float offsetZ = random(getParticleSeed(index, 2));
+    
+    float cellSizeX = size.x / gridX;
+    float cellSizeY = size.y / gridY;
+    float cellSizeZ = size.z / gridZ;
+    
+    float3 pos;
+    pos.x = minBounds.x + (ix + offsetX) * cellSizeX;
+    pos.y = minBounds.y + (iy + offsetY) * cellSizeY;
+    pos.z = minBounds.z + (iz + offsetZ) * cellSizeZ;
+    
+    return pos;
+}
+
+float3 generateRandomColor(uint index)
+{
+    float3 color;
+    color.x = random(getParticleSeed(index, 10));
+    color.y = random(getParticleSeed(index, 11));
+    color.z = random(getParticleSeed(index, 12));
+    return color;
+}
+
+[numthreads(64,1,1)] 
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;  
+    
+    Particle particle;
+    
+    if (index >= _NumParticles)
+    {
+        particle.pos = float3(999999, 999999, 999999);
+        particle.color = float3(0, 0, 0);
+        particle.velocity = float3(0, 0, 0);
+    }
+    else
+    {
+        particle.pos = generateUniformPos(index);
+        particle.color = generateRandomColor(index);
+        particle.velocity = _InitialVelocity;
+    }
+    
+    _Particles[index] = particle;
+}

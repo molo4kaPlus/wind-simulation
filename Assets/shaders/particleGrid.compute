@@ -1,0 +1,78 @@
+#pragma kernel ClearGrid
+#pragma kernel BuildGrid
+
+struct Particle
+{
+    float3 pos;
+    float3 color;
+    float3 velocity;
+};
+
+StructuredBuffer<Particle> _Particles;
+
+RWStructuredBuffer<int> _GridHeads;
+RWStructuredBuffer<int> _GridNext;
+
+int _NumParticles;
+
+float3 _SimulationCenter;
+float3 _SimulationSize;
+
+int3 _GridResolution;
+float _CellSize;
+
+float3 getSimMin()
+{
+    return _SimulationCenter - _SimulationSize * 0.5;
+}
+
+int3 WorldToCell(float3 pos)
+{
+    float3 local = pos - getSimMin();
+
+    int3 c = int3(floor(local / _CellSize));
+
+    return clamp(c, int3(0,0,0), _GridResolution - 1);
+}
+
+int FlattenCell(int3 c)
+{
+    return c.x +
+           c.y * _GridResolution.x +
+           c.z * _GridResolution.x * _GridResolution.y;
+}
+
+[numthreads(64,1,1)]
+void ClearGrid(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+
+    uint total = _GridResolution.x * _GridResolution.y * _GridResolution.z;
+
+    if (index >= total)
+        return;
+
+    _GridHeads[index] = -1;
+}
+
+[numthreads(64,1,1)]
+void BuildGrid(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+
+    if (index >= _NumParticles)
+        return;
+
+    Particle p = _Particles[index];
+
+    if (p.pos.x > 999998)
+        return;
+
+    int3 cell = WorldToCell(p.pos);
+    int flat = FlattenCell(cell);
+
+    int oldHead;
+    InterlockedExchange(_GridHeads[flat], index, oldHead);
+
+    _GridNext[index] = oldHead;
+}

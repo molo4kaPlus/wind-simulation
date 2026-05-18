@@ -1,0 +1,251 @@
+#pragma kernel ClearPressure
+#pragma kernel BuildPressure
+#pragma kernel BlurHorizontal
+#pragma kernel BlurVertical
+#pragma kernel ReduceMax
+#pragma kernel FinalReduce
+
+struct Particle
+{
+    float3 pos;
+    float3 color;
+    float3 velocity;
+};
+
+StructuredBuffer<Particle> _Particles;
+StructuredBuffer<int> _GridHeads;
+StructuredBuffer<int> _GridNext;
+
+RWTexture2D<float> _PressureTexture;
+RWTexture2D<float> _BlurTexture;
+RWTexture2D<float> _MaxTexture;
+RWStructuredBuffer<float> _MaxBuffer;
+
+int _NumParticles;
+int _Resolution;
+int _GroupCount;
+
+float3 _SimulationCenter;
+float3 _SimulationSize;
+
+int3 _GridResolution;
+float _CellSize;
+
+int _SliceAxis;
+float _SlicePosition;
+float _SliceThickness;
+
+float3 getSimMin()
+{
+    return _SimulationCenter - _SimulationSize * 0.5;
+}
+
+float3 getSimMax()
+{
+    return _SimulationCenter + _SimulationSize * 0.5;
+}
+
+int FlattenCell(int3 c)
+{
+    return c.x +
+           c.y * _GridResolution.x +
+           c.z * _GridResolution.x * _GridResolution.y;
+}
+
+int3 WorldToCell(float3 pos)
+{
+    float3 local = pos - getSimMin();
+    int3 c = int3(floor(local / _CellSize));
+    return clamp(c, int3(0,0,0), _GridResolution - 1);
+}
+
+[numthreads(8,8,1)]
+void ClearPressure(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Resolution || id.y >= _Resolution)
+        return;
+
+    _PressureTexture[int2(id.xy)] = 0.0;
+}
+
+[numthreads(8,8,1)]
+void BuildPressure(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Resolution || id.y >= _Resolution)
+        return;
+
+    float3 minBounds = getSimMin();
+    float3 maxBounds = getSimMax();
+
+    float u = (id.x + 0.5) / _Resolution;
+    float v = (id.y + 0.5) / _Resolution;
+
+    float3 samplePos;
+
+    if (_SliceAxis == 0)
+    {
+        samplePos = float3(
+            _SlicePosition,
+            lerp(minBounds.y, maxBounds.y, u),
+            lerp(minBounds.z, maxBounds.z, v)
+        );
+    }
+    else if (_SliceAxis == 1)
+    {
+        samplePos = float3(
+            lerp(minBounds.x, maxBounds.x, u),
+            _SlicePosition,
+            lerp(minBounds.z, maxBounds.z, v)
+        );
+    }
+    else
+    {
+        samplePos = float3(
+            lerp(minBounds.x, maxBounds.x, u),
+            lerp(minBounds.y, maxBounds.y, v),
+            _SlicePosition
+        );
+    }
+
+    float h = _SliceThickness;
+    float h2 = h * h;
+
+    float density = 0.0;
+
+    int3 center = WorldToCell(samplePos);
+
+    for (int z = -1; z <= 1; z++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                int3 c = center + int3(x,y,z);
+
+                if (any(c < 0) || any(c >= _GridResolution))
+                    continue;
+
+                int head = _GridHeads[FlattenCell(c)];
+
+                while (head != -1)
+                {
+                    Particle p = _Particles[head];
+
+                    float axisDist = 0.0;
+
+                    if (_SliceAxis == 0)
+                        axisDist = abs(p.pos.x - _SlicePosition);
+                    else if (_SliceAxis == 1)
+                        axisDist = abs(p.pos.y - _SlicePosition);
+                    else
+                        axisDist = abs(p.pos.z - _SlicePosition);
+
+                    if (axisDist <= h)
+                    {
+                        float3 d = p.pos - samplePos;
+                        float r2 = dot(d, d);
+
+                        if (r2 < h2)
+                        {
+                            float q = 1.0 - r2 / h2;
+                            density += q * q * q;
+                        }
+                    }
+
+                    head = _GridNext[head];
+                }
+            }
+        }
+    }
+
+    _PressureTexture[int2(id.xy)] = density;
+}
+
+[numthreads(8,8,1)]
+void BlurHorizontal(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Resolution || id.y >= _Resolution)
+        return;
+
+    int2 p = int2(id.xy);
+
+    float sum = 0.0;
+
+    sum += _PressureTexture[int2(clamp(p.x - 2, 0, _Resolution - 1), p.y)] * 0.06136;
+    sum += _PressureTexture[int2(clamp(p.x - 1, 0, _Resolution - 1), p.y)] * 0.24477;
+    sum += _PressureTexture[p] * 0.38774;
+    sum += _PressureTexture[int2(clamp(p.x + 1, 0, _Resolution - 1), p.y)] * 0.24477;
+    sum += _PressureTexture[int2(clamp(p.x + 2, 0, _Resolution - 1), p.y)] * 0.06136;
+
+    _BlurTexture[p] = sum;
+}
+
+[numthreads(8,8,1)]
+void BlurVertical(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Resolution || id.y >= _Resolution)
+        return;
+
+    int2 p = int2(id.xy);
+
+    float sum = 0.0;
+
+    sum += _BlurTexture[int2(p.x, clamp(p.y - 2, 0, _Resolution - 1))] * 0.06136;
+    sum += _BlurTexture[int2(p.x, clamp(p.y - 1, 0, _Resolution - 1))] * 0.24477;
+    sum += _BlurTexture[p] * 0.38774;
+    sum += _BlurTexture[int2(p.x, clamp(p.y + 1, 0, _Resolution - 1))] * 0.24477;
+    sum += _BlurTexture[int2(p.x, clamp(p.y + 2, 0, _Resolution - 1))] * 0.06136;
+
+    _PressureTexture[p] = sum;
+}
+
+groupshared float sharedMax[64];
+
+[numthreads(8,8,1)]
+void ReduceMax(
+    uint3 id : SV_DispatchThreadID,
+    uint3 gid : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID)
+{
+    uint localIndex = gid.y * 8 + gid.x;
+
+    float v = 0.0;
+
+    if (id.x < _Resolution && id.y < _Resolution)
+        v = _PressureTexture[int2(id.xy)];
+
+    sharedMax[localIndex] = v;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint stride = 32; stride > 0; stride >>= 1)
+    {
+        if (localIndex < stride)
+            sharedMax[localIndex] =
+                max(sharedMax[localIndex], sharedMax[localIndex + stride]);
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (localIndex == 0)
+    {
+        uint groupIndex = groupId.y * _GroupCount + groupId.x;
+        _MaxBuffer[groupIndex] = sharedMax[0];
+    }
+}
+
+[numthreads(64,1,1)]
+void FinalReduce(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x > 0)
+        return;
+
+    float maxValue = 0.0;
+
+    uint total = _GroupCount * _GroupCount;
+
+    for (uint i = 0; i < total; i++)
+        maxValue = max(maxValue, _MaxBuffer[i]);
+
+    _MaxTexture[int2(0,0)] = max(maxValue, 0.0001);
+}

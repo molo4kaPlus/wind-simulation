@@ -1,0 +1,3 @@
+rep "winder2/winder2@10170519074517@cloud"
+  path "/"
+    smartbranch "/main"

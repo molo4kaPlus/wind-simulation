@@ -1,0 +1,91 @@
+#pragma kernel RenderSlice
+#pragma kernel ClearSliceTexture
+
+struct Particle
+{
+    float3 pos;
+    float3 color;
+    float3 velocity;
+};
+
+RWTexture2D<float4> _SliceTexture;
+StructuredBuffer<Particle> _Particles;
+
+int _TextureResolution;
+float _SliceX;
+float _SliceThickness;
+float3 _SimulationCenter;
+float3 _SimulationSize;
+int _ParticleCount;
+
+// Ядро для очистки текстуры
+[numthreads(8, 8, 1)]
+void ClearSliceTexture(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _TextureResolution && id.y < _TextureResolution)
+    {
+        _SliceTexture[id.xy] = float4(0, 0, 0, 0);
+    }
+}
+
+// Основное ядро - теперь обрабатывает частицы, а не пиксели
+[numthreads(64, 1, 1)]
+void RenderSlice(uint3 id : SV_DispatchThreadID)
+{
+    uint particleIndex = id.x;
+    
+    // Пропускаем, если частица за пределами
+    if (particleIndex >= _ParticleCount)
+        return;
+    
+    Particle p = _Particles[particleIndex];
+    
+    // Проверяем, находится ли частица в пределах среза по X
+    float distanceToSlice = abs(p.pos.x - _SliceX);
+    float halfThickness = _SliceThickness * 0.5;
+    
+    if (distanceToSlice >= halfThickness)
+        return;
+    
+    // Вычисляем вес на основе расстояния до среза
+    float weight = 1.0 - smoothstep(0, halfThickness, distanceToSlice);
+    
+    // Преобразуем позицию частицы в UV-координаты текстуры (YZ плоскость)
+    float u = (p.pos.z - (_SimulationCenter.z - _SimulationSize.z * 0.5)) / _SimulationSize.z;
+    float v = (p.pos.y - (_SimulationCenter.y - _SimulationSize.y * 0.5)) / _SimulationSize.y;
+    
+    // Проверяем, попадает ли частица в текстуру
+    if (u < 0 || u > 1 || v < 0 || v > 1)
+        return;
+    
+    // Преобразуем в пиксельные координаты
+    int2 pixelCoord = int2(u * _TextureResolution, v * _TextureResolution);
+    
+    // Рисуем точку с радиусом в зависимости от толщины среза
+    float pointRadius = max(1.0, _SliceThickness * _TextureResolution * 0.5);
+    
+    // Рисуем частицу как мягкую точку
+    for (int dy = -2; dy <= 2; dy++)
+    {
+        for (int dx = -2; dx <= 2; dx++)
+        {
+            int2 writeCoord = pixelCoord + int2(dx, dy);
+            
+            if (writeCoord.x < 0 || writeCoord.x >= _TextureResolution ||
+                writeCoord.y < 0 || writeCoord.y >= _TextureResolution)
+                continue;
+            
+            // Мягкое пятно
+            float dist = length(float2(dx, dy));
+            float spotWeight = weight * exp(-dist * dist * 2.0);
+            
+            if (spotWeight > 0.001)
+            {
+                // Атомарное сложение в текстуру
+                float4 currentValue = _SliceTexture[writeCoord];
+                float4 newValue = currentValue + float4(p.color * spotWeight, spotWeight);
+                _SliceTexture[writeCoord] = newValue;
+            }
+        }
+    }
+}

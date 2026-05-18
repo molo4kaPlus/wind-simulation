@@ -1,0 +1,269 @@
+#pragma kernel UpdateParticles
+
+float3 _SimulationCenter;
+float3 _SimulationSize;
+float3 _Force;
+float _DeltaTime;
+float _Time;
+int _Seed;
+
+Texture3D<float> _SDFTexture;
+float3 _SDFCenter;
+float3 _SDFSize;
+float _CollisionResponse;
+float3 _InitialVelocity;
+
+int _NumParticles;
+float _InteractionRadius;
+float _InteractionStrength;
+
+StructuredBuffer<int> _GridHeads;
+StructuredBuffer<int> _GridNext;
+
+int3 _GridResolution;
+float _CellSize;
+
+SamplerState sampler_SDFTexture
+{
+    Filter = MIN_MAG_MIP_LINEAR;
+    AddressU = Clamp;
+    AddressV = Clamp;
+    AddressW = Clamp;
+};
+
+struct Particle
+{
+    float3 pos;
+    float3 color;
+    float3 velocity;
+};
+
+RWStructuredBuffer<Particle> _Particles;
+
+float3 getSimMax() { return _SimulationCenter + _SimulationSize * 0.5; }
+float3 getSimMin() { return _SimulationCenter - _SimulationSize * 0.5; }
+
+float random(uint seed)
+{
+    seed = (seed << 13) ^ seed;
+    return ((seed * (seed * seed * 15731 + 789221) + 1376312589) & 0x7fffffff) / 2147483648.0;
+}
+
+uint getParticleSeed(uint index, uint component, float time)
+{
+    return (uint)(_Seed * 73856093) ^
+           (index * 19349663) ^
+           (component * 83492791) ^
+           (uint)(time * 1000);
+}
+
+int3 WorldToCell(float3 pos)
+{
+    float3 local = pos - getSimMin();
+    int3 c = int3(floor(local / _CellSize));
+    return clamp(c, int3(0,0,0), _GridResolution - 1);
+}
+
+int FlattenCell(int3 c)
+{
+    return c.x +
+           c.y * _GridResolution.x +
+           c.z * _GridResolution.x * _GridResolution.y;
+}
+
+float SampleSDF(float3 worldPos)
+{
+    float3 localPos = worldPos - _SDFCenter;
+    float3 halfSize = _SDFSize * 0.5;
+
+    if (abs(localPos.x) > halfSize.x ||
+        abs(localPos.y) > halfSize.y ||
+        abs(localPos.z) > halfSize.z)
+        return 1.0;
+
+    float3 uvw = float3(
+        (localPos.x / _SDFSize.x) + 0.5,
+        (localPos.y / _SDFSize.y) + 0.5,
+        (localPos.z / _SDFSize.z) + 0.5
+    );
+
+    return _SDFTexture.SampleLevel(sampler_SDFTexture, uvw, 0);
+}
+
+float3 CalculateSDFGradient(float3 pos, float epsilon)
+{
+    float3 gradient;
+
+    float3 eps = float3(
+        epsilon * _SDFSize.x / 2.0,
+        epsilon * _SDFSize.y / 2.0,
+        epsilon * _SDFSize.z / 2.0
+    );
+
+    gradient.x = SampleSDF(pos + float3(eps.x,0,0)) - SampleSDF(pos - float3(eps.x,0,0));
+    gradient.y = SampleSDF(pos + float3(0,eps.y,0)) - SampleSDF(pos - float3(0,eps.y,0));
+    gradient.z = SampleSDF(pos + float3(0,0,eps.z)) - SampleSDF(pos - float3(0,0,eps.z));
+
+    float len = length(gradient);
+
+    if (len > 0.0001)
+        return gradient / len;
+
+    return float3(0,1,0);
+}
+
+Particle CreateNewParticle(uint index, float time)
+{
+    Particle p;
+
+    float3 minBounds = getSimMin();
+    float3 maxBounds = getSimMax();
+    float3 size = maxBounds - minBounds;
+
+    float y = random(getParticleSeed(index, 21, time));
+    float z = random(getParticleSeed(index, 22, time));
+
+    p.pos = float3(
+        minBounds.x,
+        minBounds.y + y * size.y,
+        minBounds.z + z * size.z
+    );
+
+    float3 velocity;
+    velocity.x = 1.0;
+    velocity.y = (random(getParticleSeed(index, 23, time)) - 0.5) * 0.5;
+    velocity.z = (random(getParticleSeed(index, 24, time)) - 0.5) * 0.5;
+
+    p.velocity = normalize(velocity) * _InitialVelocity;
+
+    p.color.x = random(getParticleSeed(index, 30, time));
+    p.color.y = random(getParticleSeed(index, 31, time));
+    p.color.z = random(getParticleSeed(index, 32, time));
+
+    return p;
+}
+
+bool IsInsideBounds(float3 pos)
+{
+    float3 minBounds = getSimMin();
+    float3 maxBounds = getSimMax();
+
+    return pos.x >= minBounds.x && pos.x <= maxBounds.x &&
+           pos.y >= minBounds.y && pos.y <= maxBounds.y &&
+           pos.z >= minBounds.z && pos.z <= maxBounds.z;
+}
+
+float3 CalculateParticleInteraction(uint selfIndex, float3 selfPos)
+{
+    float3 force = 0.0;
+    float radiusSq = _InteractionRadius * _InteractionRadius;
+    int count = 0;
+
+    int3 center = WorldToCell(selfPos);
+
+    for (int z = -1; z <= 1; z++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                int3 c = center + int3(x, y, z);
+
+                if (any(c < 0) || any(c >= _GridResolution))
+                    continue;
+
+                int head = _GridHeads[FlattenCell(c)];
+
+                while (head != -1)
+                {
+                    if (head != selfIndex)
+                    {
+                        Particle other = _Particles[head];
+
+                        float3 delta = selfPos - other.pos;
+                        float distSq = dot(delta, delta);
+
+                        if (distSq > 0.000001 && distSq < radiusSq)
+                        {
+                            float dist = sqrt(distSq);
+                            float3 dir = delta / dist;
+
+                            float t = 1.0 - dist / _InteractionRadius;
+
+                            force += dir * (t * _InteractionStrength);
+                            count++;
+                        }
+                    }
+
+                    head = _GridNext[head];
+                }
+            }
+        }
+    }
+
+    if (count > 0)
+        force /= count;
+
+    return force;
+}
+
+void ResolveSDFCollision(inout float3 pos, inout float3 velocity)
+{
+    const int MAX_ITERATIONS = 10;
+
+    for (int iter = 0; iter < MAX_ITERATIONS; iter++)
+    {
+        float sdfValue = SampleSDF(pos);
+
+        if (sdfValue >= -0.001)
+            break;
+
+        float3 gradient = CalculateSDFGradient(pos, 0.01);
+
+        float pushDistance = -sdfValue * 1.2;
+
+        pos += gradient * pushDistance;
+
+        if (iter == MAX_ITERATIONS - 1)
+        {
+            float velocityDot = dot(velocity, gradient);
+
+            if (velocityDot < 0)
+            {
+                velocity -= (1.0 + _CollisionResponse) * velocityDot * gradient;
+                velocity *= 0.95;
+            }
+        }
+    }
+}
+
+[numthreads(64,1,1)]
+void UpdateParticles(uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x;
+
+    if (index >= _NumParticles)
+        return;
+
+    Particle p = _Particles[index];
+
+    if (p.pos.x > 999998)
+        return;
+
+    p.velocity += _Force * _DeltaTime;
+
+    float3 interaction = CalculateParticleInteraction(index, p.pos);
+    p.velocity += interaction * _DeltaTime;
+    p.velocity *= 0.999;
+
+    p.pos += p.velocity * _DeltaTime;
+
+    ResolveSDFCollision(p.pos, p.velocity);
+
+    if (!IsInsideBounds(p.pos))
+    {
+        p = CreateNewParticle(index, _Time);
+    }
+
+    _Particles[index] = p;
+}
